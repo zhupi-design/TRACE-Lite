@@ -7,40 +7,70 @@
   <style>
     body { font-family: Arial, sans-serif; background: #0f0f1a; color: #eee; padding: 20px; }
     h1 { color: #a855f7; }
+    h2 { color: #a855f7; margin-top: 30px; }
     input[type=file] { margin: 10px 0; padding: 8px; background: #222; color: #fff; border: 1px solid #555; }
+    .stats { background: #1e1e2f; padding: 12px; border-radius: 8px; margin: 10px 0; border: 1px solid #333; }
+    .stats b { color: #a855f7; }
     table { width: 100%; border-collapse: collapse; margin-top: 15px; }
-    th, td { border: 1px solid #333; padding: 8px; text-align: left; }
+    th, td { border: 1px solid #333; padding: 8px; text-align: left; font-size: 13px; }
     th { background: #1e1e2f; }
-    tr.suspicious { background: #4a1010; }
-    .reason { color: #ff8080; font-size: 13px; }
+    tr.low { background: #1a3a1a; }
+    tr.medium { background: #4a3a10; }
+    tr.high { background: #4a1010; }
+    .badge { padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: bold; }
+    .badge-low { background: #2d5a2d; }
+    .badge-medium { background: #6b5a1a; }
+    .badge-high { background: #8a1a1a; }
     #graph { width: 100%; height: 500px; margin-top: 20px; border: 1px solid #333; background: #0a0a12; }
+    button { padding: 10px 20px; background: #a855f7; color: #fff; border: none; border-radius: 6px; font-size: 14px; cursor: pointer; margin: 10px 0; }
+    button:hover { background: #9333ea; }
+    .chain { background: #1e1e2f; padding: 10px; border-radius: 6px; margin: 10px 0; border-left: 3px solid #a855f7; }
   </style>
 </head>
 <body>
   <h1>TRACE Lite — поиск подозрительных транзакций</h1>
   <p>Загрузите CSV (колонки: id, from_account, to_account, amount, date).</p>
   <input type="file" id="csvFile" accept=".csv" />
+  <div id="stats" class="stats" style="display:none;"></div>
+  <button id="downloadBtn" style="display:none;" onclick="downloadResults()">Скачать results.csv</button>
+  <h2>Список транзакций (отсортирован по риску)</h2>
   <table id="resultTable">
     <thead>
-      <tr><th>ID</th><th>Откуда</th><th>Куда</th><th>Сумма</th><th>Дата</th><th>Риск</th></tr>
+      <tr><th>ID</th><th>Откуда</th><th>Куда</th><th>Сумма</th><th>Дата</th><th>Скор</th><th>Уровень</th><th>Причины</th></tr>
     </thead>
     <tbody></tbody>
   </table>
   <h2>Граф связей между счетами</h2>
   <div id="graph"></div>
+  <h2>Цепочки посредников</h2>
+  <div id="chains"></div>
 
   <script>
     const fileInput = document.getElementById('csvFile');
     const tbody = document.querySelector('#resultTable tbody');
+    const statsDiv = document.getElementById('stats');
+    const chainsDiv = document.getElementById('chains');
+    let currentResults = [];
 
-    function checkRisk(tx) {
+    function checkRisk(tx, avgAmount, knownRecipients) {
       const reasons = [];
+      let score = 0;
       const amount = parseFloat(tx.amount);
       const hour = new Date(tx.date).getHours();
-      if (amount > 1000000) reasons.push('Сумма > 1 000 000');
-      if (!isNaN(hour) && hour >= 0 && hour <= 5) reasons.push('Ночной перевод');
-      if (tx.from_account === tx.to_account) reasons.push('Перевод самому себе');
-      return reasons;
+
+      if (amount > 1000000) { reasons.push('Сумма > 1 000 000'); score += 30; }
+      if (!isNaN(hour) && hour >= 0 && hour <= 5) { reasons.push('Ночной перевод'); score += 25; }
+      if (tx.from_account === tx.to_account) { reasons.push('Перевод самому себе'); score += 20; }
+      if (amount > avgAmount * 5) { reasons.push('Сумма в ' + Math.round(amount / avgAmount) + ' раз выше обычной'); score += 25; }
+      if (!knownRecipients.has(tx.to_account)) { reasons.push('Новый получатель'); score += 20; }
+
+      return { reasons, score: Math.min(score, 100) };
+    }
+
+    function level(score) {
+      if (score >= 70) return 'высокий';
+      if (score >= 40) return 'средний';
+      return 'низкий';
     }
 
     fileInput.addEventListener('change', (e) => {
@@ -58,64 +88,88 @@
           return obj;
         }).filter(t => t.id);
 
+        const accounts = new Set();
+        let totalSum = 0;
+        transactions.forEach(t => { accounts.add(t.from_account); accounts.add(t.to_account); totalSum += parseFloat(t.amount) || 0; });
+        const avgAmount = totalSum / transactions.length || 0;
+        const knownRecipients = new Set(transactions.map(t => t.to_account));
+
         const counts = {};
         transactions.forEach(t => counts[t.from_account] = (counts[t.from_account] || 0) + 1);
+
+        const results = transactions.map(tx => {
+          const risk = checkRisk(tx, avgAmount, knownRecipients);
+          if (counts[tx.from_account] > 3) { risk.reasons.push('Частые переводы (>3)'); risk.score = Math.min(risk.score + 20, 100); }
+          return { ...tx, score: risk.score, level: level(risk.score), reasons: risk.reasons };
+        });
+
+        results.sort((a, b) => b.score - a.score);
+        currentResults = results;
+
+        statsDiv.style.display = 'block';
+        statsDiv.innerHTML = `<b>Транзакций:</b> ${transactions.length} &nbsp; | &nbsp; <b>Счетов:</b> ${accounts.size} &nbsp; | &nbsp; <b>Общая сумма:</b> ${totalSum.toLocaleString()} ₸`;
 
         tbody.innerHTML = '';
         const graphNodes = new Map();
         const graphEdges = [];
 
-        transactions.forEach(tx => {
-          const reasons = checkRisk(tx);
-          if (counts[tx.from_account] > 3) reasons.push('Частые переводы (>3)');
-
+        results.forEach(tx => {
           const tr = document.createElement('tr');
-          if (reasons.length > 0) tr.className = 'suspicious';
+          tr.className = tx.level;
           tr.innerHTML = `
             <td>${tx.id}</td>
             <td>${tx.from_account}</td>
             <td>${tx.to_account}</td>
             <td>${tx.amount}</td>
             <td>${tx.date}</td>
-            <td>${reasons.length ? '⚠️ ' + reasons.join('; ') : '✅ OK'}</td>
+            <td>${tx.score}</td>
+            <td><span class="badge badge-${tx.level}">${tx.level}</span></td>
+            <td>${tx.reasons.length ? tx.reasons.join('; ') : 'OK'}</td>
           `;
           tbody.appendChild(tr);
 
-          if (!graphNodes.has(tx.from_account)) graphNodes.set(tx.from_account, { id: tx.from_account, label: tx.from_account });
-          if (!graphNodes.has(tx.to_account)) graphNodes.set(tx.to_account, { id: tx.to_account, label: tx.to_account });
+          const isSuspicious = tx.score >= 70;
+          if (!graphNodes.has(tx.from_account)) graphNodes.set(tx.from_account, { id: tx.from_account, label: tx.from_account, color: { background: isSuspicious ? '#ef4444' : '#a855f7', border: '#fff' } });
+          if (!graphNodes.has(tx.to_account)) graphNodes.set(tx.to_account, { id: tx.to_account, label: tx.to_account, color: { background: isSuspicious ? '#ef4444' : '#a855f7', border: '#fff' } });
           graphEdges.push({ from: tx.from_account, to: tx.to_account, label: tx.amount + '₸' });
         });
 
         const nodes = new vis.DataSet(Array.from(graphNodes.values()));
         const edges = new vis.DataSet(graphEdges);
-        const container = document.getElementById('graph');
-        const data = { nodes, edges };
-
-        const options = {
-          nodes: {
-            shape: 'dot',
-            size: 18,
-            color: { background: '#a855f7', border: '#fff' },
-            font: { color: '#fff', size: 12 }
-          },
-          edges: {
-            arrows: 'to',
-            color: '#888',
-            font: { color: '#ccc', size: 10, align: 'top' },
-            smooth: { type: 'curvedCW', roundness: 0.2 }
-          },
+        new vis.Network(document.getElementById('graph'), { nodes, edges }, {
+          nodes: { shape: 'dot', size: 18, font: { color: '#fff', size: 12 } },
+          edges: { arrows: 'to', color: '#888', font: { color: '#ccc', size: 10, align: 'top' }, smooth: { type: 'curvedCW', roundness: 0.2 } },
           layout: { improvedLayout: true, randomSeed: 42 },
-          physics: {
-            enabled: true,
-            stabilization: { iterations: 300 },
-            barnesHut: { gravitationalConstant: -5000, springLength: 250, avoidOverlap: 0.5 }
-          }
-        };
+          physics: { enabled: true, stabilization: { iterations: 300 }, barnesHut: { gravitationalConstant: -5000, springLength: 250, avoidOverlap: 0.5 } }
+        });
 
-        new vis.Network(container, data, options);
+        // Цепочки посредников (простой поиск путей длиной 2)
+        const chainSet = new Set();
+        results.forEach(t1 => {
+          results.forEach(t2 => {
+            if (t1.to_account === t2.from_account && t1.from_account !== t2.to_account) {
+              chainSet.add(`${t1.from_account} → ${t1.to_account} → ${t2.to_account}`);
+            }
+          });
+        });
+        chainsDiv.innerHTML = chainSet.size
+          ? Array.from(chainSet).map(c => `<div class="chain">Цепочка: ${c}</div>`).join('')
+          : '<p>Цепочки посредников не найдены.</p>';
+
+        document.getElementById('downloadBtn').style.display = 'inline-block';
       };
       reader.readAsText(file);
     });
+
+    function downloadResults() {
+      const header = 'id,from_account,to_account,amount,date,score,level,reasons\n';
+      const rows = currentResults.map(r => `${r.id},${r.from_account},${r.to_account},${r.amount},${r.date},${r.score},${r.level},"${r.reasons.join('; ')}"`).join('\n');
+      const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'results.csv';
+      link.click();
+    }
   </script>
 </body>
 </html>
