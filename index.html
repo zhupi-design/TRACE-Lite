@@ -13,7 +13,7 @@
     th { background: #1e1e2f; }
     tr.suspicious { background: #4a1010; }
     .reason { color: #ff8080; font-size: 13px; }
-    #graph { width: 100%; height: 400px; margin-top: 20px; border: 1px solid #333; }
+    #graph { width: 100%; height: 500px; margin-top: 20px; border: 1px solid #333; background: #0a0a12; }
   </style>
 </head>
 <body>
@@ -33,26 +33,14 @@
     const fileInput = document.getElementById('csvFile');
     const tbody = document.querySelector('#resultTable tbody');
 
-    // Простые правила антифрода
     function checkRisk(tx) {
       const reasons = [];
       const amount = parseFloat(tx.amount);
       const hour = new Date(tx.date).getHours();
-
       if (amount > 1000000) reasons.push('Сумма > 1 000 000');
-      if (!isNaN(hour) && (hour >= 0 && hour <= 5)) reasons.push('Ночной перевод');
+      if (!isNaN(hour) && hour >= 0 && hour <= 5) reasons.push('Ночной перевод');
       if (tx.from_account === tx.to_account) reasons.push('Перевод самому себе');
-
       return reasons;
-    }
-
-    // Частые переводы одного счета
-    function markFrequent(transactions) {
-      const counts = {};
-      transactions.forEach(t => {
-        counts[t.from_account] = (counts[t.from_account] || 0) + 1;
-      });
-      return counts;
     }
 
     fileInput.addEventListener('change', (e) => {
@@ -70,7 +58,9 @@
           return obj;
         }).filter(t => t.id);
 
-        const counts = markFrequent(transactions);
+        const counts = {};
+        transactions.forEach(t => counts[t.from_account] = (counts[t.from_account] || 0) + 1);
+
         tbody.innerHTML = '';
         const graphNodes = new Map();
         const graphEdges = [];
@@ -81,7 +71,6 @@
 
           const tr = document.createElement('tr');
           if (reasons.length > 0) tr.className = 'suspicious';
-
           tr.innerHTML = `
             <td>${tx.id}</td>
             <td>${tx.from_account}</td>
@@ -92,7 +81,6 @@
           `;
           tbody.appendChild(tr);
 
-          // Граф
           if (!graphNodes.has(tx.from_account)) graphNodes.set(tx.from_account, { id: tx.from_account, label: tx.from_account });
           if (!graphNodes.has(tx.to_account)) graphNodes.set(tx.to_account, { id: tx.to_account, label: tx.to_account });
           graphEdges.push({ from: tx.from_account, to: tx.to_account, label: tx.amount + '₸' });
@@ -102,11 +90,28 @@
         const edges = new vis.DataSet(graphEdges);
         const container = document.getElementById('graph');
         const data = { nodes, edges };
+
         const options = {
-          nodes: { shape: 'dot', size: 16, color: { background: '#a855f7', border: '#fff' } },
-          edges: { arrows: 'to', color: '#888', font: { color: '#ccc', align: 'top' } },
-          physics: { stabilization: true }
+          nodes: {
+            shape: 'dot',
+            size: 18,
+            color: { background: '#a855f7', border: '#fff' },
+            font: { color: '#fff', size: 12 }
+          },
+          edges: {
+            arrows: 'to',
+            color: '#888',
+            font: { color: '#ccc', size: 10, align: 'top' },
+            smooth: { type: 'curvedCW', roundness: 0.2 }
+          },
+          layout: { improvedLayout: true, randomSeed: 42 },
+          physics: {
+            enabled: true,
+            stabilization: { iterations: 300 },
+            barnesHut: { gravitationalConstant: -5000, springLength: 250, avoidOverlap: 0.5 }
+          }
         };
+
         new vis.Network(container, data, options);
       };
       reader.readAsText(file);
