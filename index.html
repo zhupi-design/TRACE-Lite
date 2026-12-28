@@ -6,13 +6,12 @@
   <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
   <style>
     body { font-family: Arial, sans-serif; background: #0f0f1a; color: #eee; padding: 20px; }
-    h1 { color: #a855f7; }
-    h2 { color: #a855f7; margin-top: 30px; }
+    h1, h2 { color: #a855f7; }
     input[type=file] { margin: 10px 0; padding: 8px; background: #222; color: #fff; border: 1px solid #555; }
     .stats { background: #1e1e2f; padding: 12px; border-radius: 8px; margin: 10px 0; border: 1px solid #333; }
     .stats b { color: #a855f7; }
     table { width: 100%; border-collapse: collapse; margin-top: 15px; }
-    th, td { border: 1px solid #333; padding: 8px; text-align: left; font-size: 13px; }
+    th, td { border: 1px solid #333; padding: 6px; text-align: left; font-size: 12px; }
     th { background: #1e1e2f; }
     tr.low { background: #1a3a1a; }
     tr.medium { background: #4a3a10; }
@@ -24,12 +23,12 @@
     #graph { width: 100%; height: 500px; margin-top: 20px; border: 1px solid #333; background: #0a0a12; }
     button { padding: 10px 20px; background: #a855f7; color: #fff; border: none; border-radius: 6px; font-size: 14px; cursor: pointer; margin: 10px 0; }
     button:hover { background: #9333ea; }
-    .chain { background: #1e1e2f; padding: 10px; border-radius: 6px; margin: 10px 0; border-left: 3px solid #a855f7; }
+    .chain { background: #1e1e2f; padding: 8px; border-radius: 6px; margin: 6px 0; border-left: 3px solid #a855f7; font-size: 12px; }
   </style>
 </head>
 <body>
   <h1>TRACE Lite — поиск подозрительных транзакций</h1>
-  <p>Загрузите CSV (колонки: id, from_account, to_account, amount, date).</p>
+  <p>Загрузите CSV с транзакциями (поддерживаются колонки организаторов: transaction_id, timestamp, sender_account, receiver_account, amount, channel, city, sender_account_age_days).</p>
   <input type="file" id="csvFile" accept=".csv" />
   <div id="stats" class="stats" style="display:none;"></div>
   <button id="downloadBtn" style="display:none;" onclick="downloadResults()">Скачать results.csv</button>
@@ -40,7 +39,7 @@
     </thead>
     <tbody></tbody>
   </table>
-  <h2>Граф связей между счетами</h2>
+  <h2>Граф связей между счетами (топ-подозрительные)</h2>
   <div id="graph"></div>
   <h2>Цепочки посредников</h2>
   <div id="chains"></div>
@@ -52,18 +51,35 @@
     const chainsDiv = document.getElementById('chains');
     let currentResults = [];
 
-    function checkRisk(tx, avgAmount, knownRecipients) {
+    // Разбор строки CSV с учётом кавычек
+    function parseCSVLine(line) {
+      const res = [];
+      let cur = '', inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') { inQuotes = !inQuotes; continue; }
+        if (ch === ',' && !inQuotes) { res.push(cur.trim()); cur = ''; }
+        else cur += ch;
+      }
+      res.push(cur.trim());
+      return res;
+    }
+
+    function checkRisk(tx, avgAmount, knownRecipients, senderCounts) {
       const reasons = [];
       let score = 0;
-      const amount = parseFloat(tx.amount);
-      const hour = new Date(tx.date).getHours();
+      const amount = parseFloat(tx.amount) || 0;
+      const hour = new Date(tx.date.replace(' ', 'T')).getHours();
 
-      if (amount > 1000000) { reasons.push('Сумма > 1 000 000'); score += 30; }
-      if (!isNaN(hour) && hour >= 0 && hour <= 5) { reasons.push('Ночной перевод'); score += 25; }
-      if (tx.from_account === tx.to_account) { reasons.push('Перевод самому себе'); score += 20; }
-      if (amount > avgAmount * 5) { reasons.push('Сумма в ' + Math.round(amount / avgAmount) + ' раз выше обычной'); score += 25; }
-      if (!knownRecipients.has(tx.to_account)) { reasons.push('Новый получатель'); score += 20; }
-
+      if (amount > 1000000) { reasons.push('Сумма > 1 000 000'); score += 25; }
+      if (amount > avgAmount * 5) { reasons.push('Сумма в ' + Math.round(amount / avgAmount) + ' раз выше средней'); score += 20; }
+      if (!isNaN(hour) && hour >= 0 && hour <= 5) { reasons.push('Ночной перевод (00:00–05:59)'); score += 20; }
+      if (tx.from_account === tx.to_account) { reasons.push('Перевод самому себе'); score += 15; }
+      if (senderCounts[tx.from_account] > 5) { reasons.push('Много переводов с одного счёта (>5)'); score += 15; }
+      if (!knownRecipients.has(tx.to_account)) { reasons.push('Новый получатель'); score += 15; }
+      if (tx.account_age !== undefined && !isNaN(tx.account_age) && tx.account_age < 30) {
+        reasons.push('Возраст счёта менее 30 дней'); score += 20;
+      }
       return { reasons, score: Math.min(score, 100) };
     }
 
@@ -79,27 +95,44 @@
       const reader = new FileReader();
       reader.onload = (event) => {
         const text = event.target.result.trim();
-        const lines = text.split(/\r?\n/);
-        const headers = lines[0].split(',').map(h => h.trim());
+        const lines = text.split(/\r?\n/).filter(l => l.trim());
+        const headers = parseCSVLine(lines[0]).map(h => h.toLowerCase());
+
+        // Определяем названия колонок (поддержка и организаторских, и старых)
+        const idx = {
+          id: headers.indexOf('transaction_id') !== -1 ? headers.indexOf('transaction_id') : headers.indexOf('id'),
+          from: headers.indexOf('sender_account') !== -1 ? headers.indexOf('sender_account') : headers.indexOf('from_account'),
+          to: headers.indexOf('receiver_account') !== -1 ? headers.indexOf('receiver_account') : headers.indexOf('to_account'),
+          amount: headers.indexOf('amount'),
+          date: headers.indexOf('timestamp') !== -1 ? headers.indexOf('timestamp') : headers.indexOf('date'),
+          age: headers.indexOf('sender_account_age_days')
+        };
+
         const transactions = lines.slice(1).map(line => {
-          const values = line.split(',').map(v => v.trim());
-          const obj = {};
-          headers.forEach((h, i) => obj[h] = values[i]);
-          return obj;
-        }).filter(t => t.id);
+          const v = parseCSVLine(line);
+          return {
+            id: v[idx.id],
+            from_account: v[idx.from],
+            to_account: v[idx.to],
+            amount: v[idx.amount],
+            date: v[idx.date],
+            account_age: idx.age !== -1 ? parseFloat(v[idx.age]) : undefined
+          };
+        }).filter(t => t.id && t.from_account && t.to_account);
 
         const accounts = new Set();
         let totalSum = 0;
-        transactions.forEach(t => { accounts.add(t.from_account); accounts.add(t.to_account); totalSum += parseFloat(t.amount) || 0; });
-        const avgAmount = totalSum / transactions.length || 0;
+        transactions.forEach(t => {
+          accounts.add(t.from_account); accounts.add(t.to_account);
+          totalSum += parseFloat(t.amount) || 0;
+        });
+        const avgAmount = totalSum / (transactions.length || 1);
         const knownRecipients = new Set(transactions.map(t => t.to_account));
-
-        const counts = {};
-        transactions.forEach(t => counts[t.from_account] = (counts[t.from_account] || 0) + 1);
+        const senderCounts = {};
+        transactions.forEach(t => senderCounts[t.from_account] = (senderCounts[t.from_account] || 0) + 1);
 
         const results = transactions.map(tx => {
-          const risk = checkRisk(tx, avgAmount, knownRecipients);
-          if (counts[tx.from_account] > 3) { risk.reasons.push('Частые переводы (>3)'); risk.score = Math.min(risk.score + 20, 100); }
+          const risk = checkRisk(tx, avgAmount, knownRecipients, senderCounts);
           return { ...tx, score: risk.score, level: level(risk.score), reasons: risk.reasons };
         });
 
@@ -113,7 +146,7 @@
         const graphNodes = new Map();
         const graphEdges = [];
 
-        results.forEach(tx => {
+        results.slice(0, 200).forEach(tx => {
           const tr = document.createElement('tr');
           tr.className = tx.level;
           tr.innerHTML = `
@@ -128,32 +161,35 @@
           `;
           tbody.appendChild(tr);
 
-          const isSuspicious = tx.score >= 70;
-          if (!graphNodes.has(tx.from_account)) graphNodes.set(tx.from_account, { id: tx.from_account, label: tx.from_account, color: { background: isSuspicious ? '#ef4444' : '#a855f7', border: '#fff' } });
-          if (!graphNodes.has(tx.to_account)) graphNodes.set(tx.to_account, { id: tx.to_account, label: tx.to_account, color: { background: isSuspicious ? '#ef4444' : '#a855f7', border: '#fff' } });
-          graphEdges.push({ from: tx.from_account, to: tx.to_account, label: tx.amount + '₸' });
+          if (tx.score >= 70) {
+            const isSusp = true;
+            if (!graphNodes.has(tx.from_account)) graphNodes.set(tx.from_account, { id: tx.from_account, label: tx.from_account, color: { background: '#ef4444', border: '#fff' } });
+            if (!graphNodes.has(tx.to_account)) graphNodes.set(tx.to_account, { id: tx.to_account, label: tx.to_account, color: { background: '#ef4444', border: '#fff' } });
+            graphEdges.push({ from: tx.from_account, to: tx.to_account, label: tx.amount + '₸' });
+          }
         });
 
         const nodes = new vis.DataSet(Array.from(graphNodes.values()));
         const edges = new vis.DataSet(graphEdges);
         new vis.Network(document.getElementById('graph'), { nodes, edges }, {
-          nodes: { shape: 'dot', size: 18, font: { color: '#fff', size: 12 } },
-          edges: { arrows: 'to', color: '#888', font: { color: '#ccc', size: 10, align: 'top' }, smooth: { type: 'curvedCW', roundness: 0.2 } },
+          nodes: { shape: 'dot', size: 16, font: { color: '#fff', size: 10 } },
+          edges: { arrows: 'to', color: '#888', font: { color: '#ccc', size: 9 }, smooth: { type: 'curvedCW', roundness: 0.2 } },
           layout: { improvedLayout: true, randomSeed: 42 },
-          physics: { enabled: true, stabilization: { iterations: 300 }, barnesHut: { gravitationalConstant: -5000, springLength: 250, avoidOverlap: 0.5 } }
+          physics: { enabled: true, stabilization: { iterations: 300 }, barnesHut: { gravitationalConstant: -4000, springLength: 200, avoidOverlap: 0.5 } }
         });
 
-        // Цепочки посредников (простой поиск путей длиной 2)
+        // Цепочки посредников (по высокорисковым)
+        const high = results.filter(r => r.score >= 70);
         const chainSet = new Set();
-        results.forEach(t1 => {
-          results.forEach(t2 => {
+        high.forEach(t1 => {
+          high.forEach(t2 => {
             if (t1.to_account === t2.from_account && t1.from_account !== t2.to_account) {
               chainSet.add(`${t1.from_account} → ${t1.to_account} → ${t2.to_account}`);
             }
           });
         });
         chainsDiv.innerHTML = chainSet.size
-          ? Array.from(chainSet).map(c => `<div class="chain">Цепочка: ${c}</div>`).join('')
+          ? Array.from(chainSet).slice(0, 30).map(c => `<div class="chain">Цепочка: ${c}</div>`).join('')
           : '<p>Цепочки посредников не найдены.</p>';
 
         document.getElementById('downloadBtn').style.display = 'inline-block';
